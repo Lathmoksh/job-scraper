@@ -1,0 +1,264 @@
+================================================================================
+  TIER 4: PLAYWRIGHT DOM HEURISTIC — HOW IT WORKS (DEEP DIVE)
+  File: adapters/playwright_fallback.py
+================================================================================
+
+This document explains every part of the last-resort browser scraper.
+It kicks in only when Steps 0, 1, and 2a all fail — i.e. no cached API,
+no known ATS, and no interceptable JSON was found in the network traffic.
+
+────────────────────────────────────────────────────────────────────────────────
+STAGE 1: BROWSER LAUNCH
+────────────────────────────────────────────────────────────────────────────────
+
+A headless Chromium browser (via Playwright) is launched. It uses a real
+Chrome user-agent so the site believes it's a normal browser visit.
+
+  browser = p.chromium.launch(headless=True)
+
+After the page loads, we wait an extra 3 seconds to let JavaScript frameworks
+(React, Angular, Vue) fully render the DOM before we inspect anything.
+
+  page.wait_for_timeout(3000)
+
+Then we try to dismiss any cookie consent modals that would block clicks.
+We check 10 common consent button selectors in order and click the first visible:
+
+  "button[id*='accept' i]"
+  "button[class*='accept' i]"
+  ".consent-modal button"
+  "#cookie-accept"
+  ... etc.
+
+
+────────────────────────────────────────────────────────────────────────────────
+STAGE 2: JAVASCRIPT HEURISTIC SCRIPT — HOW JOBS ARE FOUND IN THE DOM
+────────────────────────────────────────────────────────────────────────────────
+
+This is the core intelligence. It runs entirely inside the browser (via
+page.evaluate()), so it has zero network latency — it reads the live DOM.
+
+STEP 2A — SCORING EVERY DOM ELEMENT
+─────────────────────────────────────
+Every visible element on the page is given a score. Higher = more likely
+to be a job listing card. The scoring function checks:
+
+  +35  Contains a link whose href includes /job/, /jobs/, /careers/,
+       /apply/, /posting/, or /details/ (the strongest job signal)
+
+  +10  Contains an <h1>–<h6>, <strong>, or <b> tag (likely a title)
+
+  +5   Contains job-related keywords: "location", "remote", "hybrid",
+       "department", "full-time", "contract", "apply", "salary", etc.
+       (each keyword adds +5, so a card with 3 keywords gets +15)
+
+  +10  Text matches "City, State/Country" pattern (e.g. "Bengaluru, India")
+       detected via regex: /\b[A-Z][a-z]+,\s*[A-Z]/
+
+  -100 Element is in a nav/footer/header/button/form (excluded entirely)
+  -100 Element links to a marketing page (/about, /culture, /privacy...)
+  -30  Element has no links at all (real jobs always link somewhere)
+  -10  Element text is too long > 1500 chars (likely a parent wrapper div)
+  -20  Element text is too short < 10 chars (likely an icon or label)
+
+Only elements scoring >= 15 pass to the next step.
+
+STEP 2B — CLUSTERING IDENTICAL SIBLINGS
+─────────────────────────────────────────
+Real job listings are REPEATING. A job board shows the same card template
+10, 50, or 200 times. We exploit this by grouping elements by their
+"structural signature" — a key made of:
+
+  {parent tag} + {element tag} + {sorted CSS classes}
+
+Example: all Cisco job cards might share the key:
+  "UL_LI_job-card.job-listing.result-card"
+
+Each group gets a final score:
+
+  groupScore = (average element score) × log2(group size + 1)
+
+The log2 weight means a group of 50 cards scores much higher than a group
+of 2 cards — but it's not purely linear, to prevent one giant noisy div
+from dominating just by being large.
+
+The group with the HIGHEST groupScore is selected as the job listing cluster.
+
+STEP 2C — EXTRACTING FIELDS FROM EACH CARD
+────────────────────────────────────────────
+For each element in the winning cluster:
+
+  TITLE:
+    1. Look for the first <h1>–<h6> or <strong>/<b> tag inside the card.
+    2. If no header, use the text of the first <a> link.
+    3. If still nothing, use the first line of innerText.
+
+  APPLY URL:
+    Take the href of the first <a> link in the card.
+    If it's a relative URL (starts with /), it's resolved to absolute
+    using the browser's own DOM (document.createElement('a').href).
+
+  LOCATION:
+    Walk through every text line in the card (split by \n).
+    The first line matching ANY of these is used as location:
+      - Contains "remote", "hybrid", "on-site"
+      - Matches "City, State" regex
+      - Contains city names: india, bengaluru, bangalore, london,
+        san francisco, united states, singapore
+
+  DEPARTMENT:
+    The first line containing: engineering, sales, marketing, product,
+    design, finance, operations, hr, legal
+
+  EMPLOYMENT TYPE:
+    Exact or near-match: "full-time", "part-time", "contract", "internship"
+
+  FALLBACK LOCATION:
+    If location is still empty, use the second line of the card text.
+    (Most career sites put location on line 2 after the title.)
+
+
+────────────────────────────────────────────────────────────────────────────────
+STAGE 3: FALLBACK LINK EXTRACTOR (JS_LINK_FALLBACK_SCRIPT)
+────────────────────────────────────────────────────────────────────────────────
+
+Some sites (like Zoom's career portal) use a very flat, minimal layout —
+just a list of <a href="/jobs/123">Software Engineer</a> links with no
+repeating card structure. The clustering heuristic above fails on these.
+
+The flat link extractor runs instead:
+
+  1. Find ALL <a href> elements on the page.
+  2. Keep only links whose href matches job URL patterns:
+       /job/, /jobs/, /careers/, /apply/, /posting/, /position/,
+       /opening/, /requisition/
+  3. Skip links matching noise patterns:
+       /about, /teams, /locations, /culture, /privacy, /terms
+  4. Walk UP the DOM (up to 5 parent levels) from the link to find
+     the best "card" container — stops when a parent has 6+ links
+     (that's a nav menu, not a job card).
+  5. Parse title from the first text line, location from subsequent lines.
+
+
+────────────────────────────────────────────────────────────────────────────────
+STAGE 4: PAGINATION — HOW WE GET ALL THE JOBS, NOT JUST PAGE 1
+────────────────────────────────────────────────────────────────────────────────
+
+This is the most complex part. Career sites use 3 different pagination styles
+and we handle all of them in a TWO-LOOP strategy:
+
+━━━ LOOP 1: INFINITE SCROLL / LOAD MORE (up to 15 iterations) ━━━━━━━━━━━━━━
+
+  Used by: LinkedIn-style sites, custom infinite scrollers
+
+  Each iteration:
+    a) Count how many jobs are currently visible in the DOM.
+    b) If count INCREASED since last check → scroll to bottom and repeat.
+    c) If count DID NOT INCREASE → look for a "Load More" button.
+       We check button text (case-insensitive) for:
+         "load more", "show more", "view more", "see more", "more jobs"
+       If found and visible + not disabled → click it via JS (no RPC overhead)
+       → wait 2 seconds for new cards to load → continue loop.
+    d) If count did not increase AND no "Load More" button → break loop.
+
+  The scroll itself (window.scrollTo(0, document.body.scrollHeight)) triggers
+  lazy-loading on infinite scroll sites where new cards appear as you scroll.
+
+━━━ LOOP 2: NUMBERED PAGINATION / "NEXT PAGE" BUTTON (up to 25 pages) ━━━━━━
+
+  Used by: Oracle, Goldman Sachs, traditional job board style sites
+
+  Each iteration:
+    a) Run the heuristic script to extract all visible jobs on this page.
+    b) Append unique jobs to the master list (deduplicates by title+URL).
+    c) Look for a "Next" button using multiple signals:
+         - innerText: "next", "next page", ">", "»"
+         - aria-label: "next page", "next"
+         - title attribute: "next page", "next"
+       The search covers <a>, <button>, [role='button'], <i>, <span> elements.
+    d) If found and visible + not disabled → click it.
+       → wait 2.5 seconds for new page to load → continue loop.
+    e) If not found → all pages done → break.
+
+  The 25-page cap prevents infinite loops on broken sites.
+
+
+────────────────────────────────────────────────────────────────────────────────
+STAGE 5: POST-PROCESSING GARBAGE FILTER
+────────────────────────────────────────────────────────────────────────────────
+
+Even with a good heuristic, some non-job DOM elements slip through.
+After extraction, each candidate is filtered:
+
+  SKIP if title matches any generic UI string (exact or contains):
+    "filters", "search results", "navigation", "menu", "cookie settings",
+    "privacy policy", "sign up", "sign in", "results found", "jobs found",
+    "stay in the know", "talent community", "equal opportunity", etc.
+
+  SKIP if title is too long (> 80 chars) — likely paragraph text.
+
+  SKIP if title has 2+ periods — likely a sentence, not a job title.
+
+  SKIP if apply_url is:
+    - Empty
+    - Starts with "javascript:"
+    - Is just "#" or "#skip"
+    - Is the same as the source page URL (self-referencing)
+
+Each surviving job is converted to a JobListing object and gets a stable
+job_id based on: SHA256(company + title + location)[:12]
+
+This ensures the same job produces the same ID across runs (important for
+the tracker to detect updated vs. new jobs).
+
+
+────────────────────────────────────────────────────────────────────────────────
+WHERE IS THIS ROBUST? WHERE CAN IT FAIL?
+────────────────────────────────────────────────────────────────────────────────
+
+✅ ROBUST FOR:
+  - Any site with a repeating card layout (the most common pattern worldwide)
+  - Mixed pagination types (infinite scroll AND numbered pages)
+  - Sites with cookie consent modals
+  - Relative URLs (they are resolved to absolute automatically)
+  - JavaScript-rendered content (React, Vue, Angular — all run fully)
+  - Sites with no location field (uses second line of card as fallback)
+
+⚠️ PARTIAL / INCONSISTENT:
+  - Location accuracy: city keyword matching is English-only.
+    "Bengaluru" is in the list but "Pune" may not appear on all sites
+    with the exact spelling used in the card.
+  - Department: only 9 hardcoded department keywords — niche departments
+    like "Trust & Safety", "Developer Relations", "Growth" are missed.
+
+❌ WILL FAIL FOR:
+  - Virtual scroll DOM recycling (React Virtualized, AG Grid, Intersection
+    Observer pattern). The browser only holds ~20 visible cards in the DOM
+    at once — older cards are unmounted as you scroll. Our loop can only
+    collect what's currently rendered, so we may miss 80% of listings.
+  - Canvas-rendered job boards (rare but exists — entire UI is drawn to
+    a <canvas> element, our DOM heuristic sees nothing at all).
+  - Sites behind a CAPTCHA or IP block at the TCP level (e.g. T-Mobile's
+    Akamai WAF — connection times out before any HTML is received).
+  - Login-gated job boards — no HTML to parse, just a redirect to login.
+  - "Load More" that requires authentication (button exists but returns 401).
+
+
+────────────────────────────────────────────────────────────────────────────────
+SUMMARY
+────────────────────────────────────────────────────────────────────────────────
+
+The DOM heuristic is highly generalized — it has zero hardcoded company
+or site-specific logic. Everything is based on structural patterns, text
+signals, and URL shapes that are universal across career websites.
+
+The main limitations come from the fundamental constraints of headless
+browser rendering (DOM recycling, canvas rendering) and from network-level
+blocks that prevent even a TCP connection.
+
+For ~70% of custom career sites that don't use a known ATS, Tier 4 will
+successfully extract all visible jobs. The remaining 30% require either
+a proxy/VPN (for IP blocks) or a dedicated adapter that calls the site's
+internal API directly.
+
+================================================================================

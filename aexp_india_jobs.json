@@ -1,0 +1,18 @@
+[
+  {
+    "job_id": "804565987038",
+    "title": "View Bengaluru Office",
+    "company": "Aexp",
+    "location": "Bengaluru, India",
+    "department": "Divyanshu | Engineer",
+    "remote": false,
+    "employment_type": "",
+    "experience_level": null,
+    "posted_at": null,
+    "apply_url": "https://www.americanexpress.com/en-us/careers/locations/bangalore/index.html?intlink=us-amex-career-en-us-locations-home-bengaluru",
+    "description_text": "“Amex has provided me with the opportunity to work on challenging and innovative projects using the latest technology.”\n\n \n\nDivyanshu | Engineer\n\nBengaluru, India\n\nView Bengaluru Office",
+    "source_url": "https://aexp.eightfold.ai/careers?location=India",
+    "extracted_at": "2026-07-22T07:15:11.706524+00:00Z",
+    "extraction_method": "playwright-heuristic"
+  }
+]
