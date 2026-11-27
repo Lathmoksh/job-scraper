@@ -1,0 +1,19 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local databases
+*.db
+*.sqlite3
+jobs_tracker.db
+
+# Scratch and temporary directories
+scratch/
+.idea/
+.vscode/
+
+# Environment and secrets
+.env
+.env.local
+*.log
